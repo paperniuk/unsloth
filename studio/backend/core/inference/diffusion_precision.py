@@ -25,8 +25,9 @@ from .family_profile import profile_table as _profile_table
 TE_QUANT_FP8 = "fp8"
 TE_QUANT_NVFP4 = "nvfp4"
 TE_QUANT_INT8 = "int8"
+TE_QUANT_INT4 = "int4"
 TE_QUANT_FP8_DYNAMIC = "fp8_dynamic"
-TE_QUANT_MODES = (TE_QUANT_FP8, TE_QUANT_NVFP4, TE_QUANT_INT8, TE_QUANT_FP8_DYNAMIC)
+TE_QUANT_MODES = (TE_QUANT_FP8, TE_QUANT_NVFP4, TE_QUANT_INT8, TE_QUANT_INT4, TE_QUANT_FP8_DYNAMIC)
 # The modes that go through torchao; plain fp8 is a layerwise torch cast and needs none.
 _TE_TORCHAO_MODES = frozenset({TE_QUANT_INT8, TE_QUANT_FP8_DYNAMIC, TE_QUANT_NVFP4})
 
@@ -81,11 +82,36 @@ def te_quant_picked_automatically(mode: Any) -> bool:
 
 
 def resolve_te_quant_request(
-    value: Optional[str], auto_scheme: Optional[str]
+    value: Optional[str], auto_scheme: Optional[str], *, target: Any = None
 ) -> tuple[Optional[str], bool]:
     """Unset or auto takes the family's auto scheme, but a miss falls back to dense instead of refusing."""
     if not te_quant_is_auto(value):
         return normalize_te_quant(value), False
+    from .diffusion_device import mps_is_discrete
+
+    on_discrete_mps = False
+    if mps_is_discrete():
+        if target is None:
+            try:
+                import torch
+
+                on_discrete_mps = torch.backends.mps.is_available()
+            except (ImportError, AttributeError, RuntimeError):
+                pass
+        else:
+            on_discrete_mps = getattr(target, "device", None) == "mps"
+    if on_discrete_mps:
+        # Discrete 4 GB AMD MPS computes in FP32 and lacks hardware FP8; an unquantized dense TE
+        # doubles to FP32 (e.g. Qwen3-4B 16 GB on a 16 GB Mac) and even an 8B INT8 TE (6.6 GB)
+        # exceeds page-cache room beside a 2.5 GB DiT. Default to ConvRot INT4 (or INT8 via
+        # UNSLOTH_MPS_DISCRETE_TE_BITS=8) backed by fused Metal RDNA1 kernels + mmap disk cache.
+        from .metal_rdna import discrete_mps_te_bits
+
+        norm_auto = normalize_te_quant(auto_scheme) if auto_scheme is not None else None
+        if discrete_mps_te_bits() == 4 and norm_auto in (None, TE_QUANT_FP8, TE_QUANT_INT8):
+            auto_scheme = TE_QUANT_INT4
+        elif norm_auto in (None, TE_QUANT_FP8):
+            auto_scheme = TE_QUANT_INT8
     if auto_scheme is None or nvfp4_blocked(auto_scheme):
         return None, False
     # Validate the family's own field rather than trusting it: a typo here would otherwise reach
@@ -179,6 +205,13 @@ def preflight_te_quant(
     its device and offload limits), fp8 otherwise -- so the gate refuses what the load would refuse."""
     normalized = normalize_te_quant(mode)
     family = getattr(fam, "name", None)
+    if normalized in (TE_QUANT_INT8, TE_QUANT_INT4) and getattr(target, "device", None) == "mps":
+        from .diffusion_device import mps_is_discrete
+
+        if mps_is_discrete():
+            # Discrete AMD MPS runs both INT4 ConvRot and weight-only INT8 via plain-tensor Metal
+            # RDNA1 modules (no torchao, offload-safe, works with or without a hosted file).
+            return None
     if normalized != TE_QUANT_INT8:
         return effective_te_quant(normalized, family)
     from .diffusion_te_prequant import (
@@ -241,6 +274,7 @@ _TE_QUANT_REQUIREMENTS = {
     TE_QUANT_FP8: "an NVIDIA or AMD GPU that runs bf16 (NVIDIA Ampere sm_80 or newer)",
     TE_QUANT_FP8_DYNAMIC: "an NVIDIA GPU with fp8 tensor cores (Ada sm_89 or newer)",
     TE_QUANT_INT8: "an NVIDIA GPU that runs bf16 (Ampere sm_80 or newer)",
+    TE_QUANT_INT4: "discrete AMD MPS with Metal RDNA1 kernels",
     TE_QUANT_NVFP4: (
         "an NVIDIA GPU that runs bf16 (Ampere sm_80 or newer) and torchao 0.15 or newer on "
         "torch 2.8 or newer"
@@ -265,7 +299,12 @@ def nvfp4_weight_only_importable() -> bool:
 
 
 def te_quant_supported(target: Any, mode: str) -> bool:
-    """CUDA bf16: e4m3 for fp8/nvfp4, sm_89+ for dynamic fp8, sm_80+ for int8; no FP4 cores."""
+    """CUDA bf16: e4m3 for fp8/nvfp4, sm_89+ for dynamic fp8, sm_80+ for int8; discrete MPS: int4/int8."""
+    if getattr(target, "device", None) == "mps" and mode in (TE_QUANT_INT4, TE_QUANT_INT8):
+        from .diffusion_device import mps_is_discrete
+
+        if mps_is_discrete():
+            return True
     if getattr(target, "device", None) != "cuda":
         return False
     if nvfp4_blocked(mode):
@@ -326,6 +365,7 @@ def quantize_text_encoders(
     offload_active: bool = False,
     logger: Any = None,
     encoders: Optional[tuple[str, ...]] = None,
+    source_root: Optional[str] = None,
 ) -> TEQuantOutcome:
     """See ``_quantize_text_encoders``; also folds in HiDream's ``text_encoder_4``, which its family loader quantizes
     (``hidream_te4_kwargs``), so a TE4 that ended up on another scheme is reported rather than hidden."""
@@ -337,6 +377,7 @@ def quantize_text_encoders(
         offload_active = offload_active,
         logger = logger,
         encoders = encoders,
+        source_root = source_root,
     )
     te4 = getattr(pipe, "text_encoder_4", None)
     if te4 is None or outcome.mode is None:
@@ -359,6 +400,7 @@ def _quantize_text_encoders(
     offload_active: bool = False,
     logger: Any = None,
     encoders: Optional[tuple[str, ...]] = None,
+    source_root: Optional[str] = None,
 ) -> TEQuantOutcome:
     """Quantise each present text encoder in place with ``mode``. Returns a ``TEQuantOutcome``
     carrying the mode applied (None when disabled, unsupported, or nothing was cast) plus WHY it
@@ -380,6 +422,36 @@ def _quantize_text_encoders(
                 + ("" if len(stored_int8) == len(present) else f" ({', '.join(stored_int8)} only)"),
                 RESOLVED_APPLIED,
             )
+        from .diffusion_device import mps_amd_gemm_enabled, mps_is_discrete
+
+        if getattr(target, "backend", None) == "mps" and mps_is_discrete():
+            # The patched wheel runs dense BF16 linears directly. Widen only when native
+            # AMD GEMM is unavailable; older MPSGraph BF16 was slower than FP32 on RDNA1.
+            import torch
+            import torch.nn as nn
+
+            t_dt = getattr(target, "dtype", None)
+            if t_dt is torch.float32 and mps_amd_gemm_enabled(torch):
+                for attr in present:
+                    getattr(pipe, attr)._unsloth_mps_native_dense_te = True
+            elif t_dt is torch.float32:
+                for attr in present:
+                    enc = getattr(pipe, attr, None)
+                    if enc is None or _hosted_te_scheme(enc) is not None:
+                        continue
+                    for m_name, mod in enc.named_modules():
+                        if (
+                            isinstance(mod, nn.Embedding)
+                            and getattr(mod, "weight", None) is not None
+                            and int(mod.weight.numel()) >= 16_000_000
+                        ) or m_name == "visual" or m_name.startswith("visual.") or ".visual." in m_name:
+                            continue
+                        for p in mod.parameters(recurse = False):
+                            if p.is_floating_point() and p.dtype != t_dt:
+                                p.data = p.data.to(t_dt)
+                        for b in mod.buffers(recurse = False):
+                            if b.is_floating_point() and b.dtype != t_dt:
+                                b.data = b.data.to(t_dt)
         return TEQuantOutcome(None)
     # A hosted int8 ConvRot encoder is already quantized (plain tensors, offload-safe): report it, never re-cast it.
     present = [a for a in attrs if getattr(pipe, a, None) is not None]
@@ -402,6 +474,73 @@ def _quantize_text_encoders(
             f"hosted int8 ConvRot weight-only {', '.join(hosted_int8)}; {', '.join(dense)} kept bf16",
             RESOLVED_APPLIED,
         )
+    from .diffusion_device import mps_is_discrete
+
+    if (
+        mode == TE_QUANT_INT4
+        and getattr(target, "backend", None) == "mps"
+        and mps_is_discrete()
+        and present
+    ):
+        # On discrete AMD MPS, quantize large text encoders (both hosted INT8-ConvRot like Qwen3-VL-8B
+        # and dense BF16 like Z-Image Qwen3-4B) to group-64 ConvRot INT4 backed by our fused Metal
+        # RDNA1 kernel and an atomic local safetensors mmap cache.
+        from .metal_rdna import quantize_text_encoder_int4_mps
+
+        quantized_attrs = []
+        for attr in present:
+            enc = getattr(pipe, attr, None)
+            if enc is None:
+                continue
+            if quantize_text_encoder_int4_mps(
+                enc,
+                attr = attr,
+                source_root = source_root,
+                compute_dtype = getattr(target, "dtype", None),
+                logger = logger,
+            ) > 0:
+                quantized_attrs.append(attr)
+        if quantized_attrs:
+            dense = [a for a in present if a not in quantized_attrs]
+            detail = "weight-only INT4 ConvRot (fused Metal RDNA1, mmap cache)"
+            if dense:
+                detail += f" on {', '.join(quantized_attrs)}; {', '.join(dense)} kept dense"
+            return TEQuantOutcome(TE_QUANT_INT4, detail, RESOLVED_APPLIED)
+        if picked_automatically:
+            return TEQuantOutcome(None)
+
+    if (
+        mode == TE_QUANT_INT8
+        and getattr(target, "backend", None) == "mps"
+        and mps_is_discrete()
+        and present
+    ):
+        # On discrete AMD MPS, quantize any large dense text encoder (e.g. Z-Image Qwen3-4B whose
+        # hosted INT8-ConvRot file is not published yet) in-place to weight-only INT8 backed by our
+        # fused Metal RDNA1 kernel, avoiding 16 GB FP32 RAM blowup on 16 GB Macs.
+        from .metal_rdna import quantize_dense_text_encoder_int8_mps
+
+        quantized_attrs = []
+        for attr in present:
+            enc = getattr(pipe, attr, None)
+            if enc is None:
+                continue
+            if _hosted_te_scheme(enc) == TE_QUANT_INT8:
+                quantized_attrs.append(attr)
+                continue
+            if quantize_dense_text_encoder_int8_mps(
+                enc, compute_dtype = getattr(target, "dtype", None), logger = logger
+            ) > 0:
+                quantized_attrs.append(attr)
+        if quantized_attrs:
+            dense = [a for a in present if a not in quantized_attrs]
+            detail = "weight-only INT8 (fused Metal RDNA1)"
+            if dense:
+                detail += f" on {', '.join(quantized_attrs)}; {', '.join(dense)} kept dense"
+            return TEQuantOutcome(TE_QUANT_INT8, detail, RESOLVED_APPLIED)
+        # Small encoders only (e.g. CLIP-L < 256 MiB) were already promoted to target.dtype above.
+        if picked_automatically:
+            return TEQuantOutcome(None)
     if picked_automatically and not any(
         _hosted_te_scheme(getattr(pipe, a)) == mode for a in present
     ):

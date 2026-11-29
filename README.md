@@ -416,6 +416,15 @@ $env:UNSLOTH_NPM_REGISTRY='https://artifactory.example.com/api/npm/npm/'; .\inst
 
 Cap Unsloth's native CPU thread pools on high-core hosts: `UNSLOTH_CPU_THREADS=8 unsloth studio -p 8888`.
 
+#### Diffusion on Intel Macs with AMD Radeon GPUs
+
+Matching torch and torchvision wheels accelerate native fp16 and bf16 matmuls. Studio uses the wheel's native bf16 path for dense text encoders loaded in bf16 when text-encoder quantization is off. [torch-mps-amd wheels](https://github.com/paperniuk/torch-mps-amd)
+
+- `UNSLOTH_MPS_FP16_ACCUMULATION=1` opts into reduced-precision accumulation for supported fp16 matmuls in the denoiser and VAE. It defaults to off.
+- `PYTORCH_MPS_AMD_GEMM=0` disables the wheel's native AMD GEMM and uses Studio's legacy dense text-encoder path.
+- `UNSLOTH_MPS_GGUF_TORCH_LINEAR=0` keeps Q2_K and Q8_0 projections on the fused path. With the patched wheel, eligible large Q8_0 projections use bounded fp16 staging by default. Large Q2_K projections use staging when FP16 accumulation is enabled.
+- `UNSLOTH_DIFFUSION_METAL_RDNA=0` disables Studio's fused weight-only Metal kernels. The native torch fallback can use more VRAM to dequantize weights.
+
 #### Vulkan, custom llama.cpp backends:
 
 Choose the `llama.cpp` build for GGUF chat at install time. The installer chooses PyTorch separately based on your GPU.

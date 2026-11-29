@@ -65,6 +65,22 @@ for _name, _old, _new in _normalize_allocator_conf():
         file = sys.stderr,
     )
 
+# Cap PyTorch MPS allocator watermarks on discrete AMD macOS GPUs (e.g. 4 GB Radeon Pro 5300M)
+# BEFORE any hardware probe or module initializes torch.mps, preventing Metal driver paging panics.
+try:
+    from core.inference.diffusion_device import (
+        MPS_HIGH_WATERMARK_ENV as _MPS_HI_ENV,
+        _mps_discrete_watermark_ratio as _mps_disc_wm,
+        mps_is_discrete as _mps_is_discrete,
+    )
+
+    if _mps_is_discrete():
+        _wm = _mps_disc_wm()
+        os.environ.setdefault(_MPS_HI_ENV, str(_wm))
+        os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", str(round(_wm * 0.8, 4)))
+except Exception:
+    pass
+
 # Windows terminals default to the active system code page. Reconfigure stdout/stderr
 # before the startup banner so non-ASCII output cannot crash the backend process.
 if sys.platform == "win32":
